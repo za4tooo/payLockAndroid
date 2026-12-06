@@ -12,16 +12,20 @@ import android.hardware.usb.UsbManager;
 import android.os.Build;
 
 import android.os.Bundle;
+import android.util.Log;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
 
+import com.google.android.material.tabs.TabLayout;
 import com.hoho.android.usbserial.driver.UsbSerialDriver;
 import com.hoho.android.usbserial.driver.UsbSerialPort;
 import com.hoho.android.usbserial.driver.UsbSerialProber;
@@ -30,283 +34,193 @@ import com.hoho.android.usbserial.util.SerialInputOutputManager;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+public class SettingsActivity extends AppCompatActivity {
 
-public class SettingsActivity extends AppCompatActivity implements SerialInputOutputManager.Listener {
-
-    private UsbManager usbManager;
     private Spinner spinnerDevices, spinnerBaud;
-    private EditText etMessageExample;
     private Button btnConnect, btnDisconnect;
     private TextView tvLog;
 
     private List<UsbSerialDriver> driverList = new ArrayList<>();
-    private UsbSerialPort serialPort = null;
-    private SerialInputOutputManager ioManager = null;
-
-    private static final String ACTION_USB_PERMISSION = "com.example.serialapp.USB_PERMISSION";
-    private PendingIntent permissionIntent;
+    private SerialConnectionManager manager;
 
     private Spinner spinnerTariff;
-    private final String[] tariffNames = {
-            "Базовый",
-            "Стандартный",
-            "Расширенный"
-    };
-    private final String[] tariffCodes = {
-            "SET_BASIC",
-            "SET_STANDARD",
-            "SET_PREMIUM"
-    };
+    private final String[] tariffNames = {"Базовый", "Стандартный", "Расширенный"};
+    private final String[] tariffCodes = {"SET_BASIC", "SET_STANDARD", "SET_PREMIUM"};
 
-    // Статический метод для вызова из MainActivity
-    public static void sendHexMessage(String hex) {
-        if (instance != null && instance.serialPort != null) {
-            instance.sendMessageInternal(hex);
-        }
-    }
+    private TabLayout tabLayout;
+    private LinearLayout tabConnection, tabTariff, tabApiKey;
+    private ApiKeyStorage apiKeyStorage;
 
-    private static SettingsActivity instance;
+    private final SerialConnectionManager.Listener connectionListener =
+            new SerialConnectionManager.Listener() {
+                @Override
+                public void onLog(String msg) {
+                    runOnUiThread(() -> tvLog.append(msg + "\n"));
+                }
+                @Override
+                public void onConnectionStateChanged(boolean connected) {
+                    runOnUiThread(() -> {
+                        btnConnect.setEnabled(!connected);
+                        btnDisconnect.setEnabled(connected);
+                    });
+                }
+                @Override
+                public void onDataReceived(byte[] data) {
+                    runOnUiThread(() -> tvLog.append(
+                            "Получено: " + manager.bytesToHex(data) + "\n"));
+                }
+            };
 
-    @SuppressLint("UnspecifiedRegisterReceiverFlag")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_settings);
-        instance = this;
 
-        usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+        manager = SerialConnectionManager.get(this);
 
         spinnerDevices = findViewById(R.id.spinnerDevices);
         spinnerBaud = findViewById(R.id.spinnerBaud);
-
         btnConnect = findViewById(R.id.btnConnect);
         btnDisconnect = findViewById(R.id.btnDisconnect);
         tvLog = findViewById(R.id.tvLog);
 
-        int flags = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-                ? PendingIntent.FLAG_IMMUTABLE
-                : 0;
-        permissionIntent = PendingIntent.getBroadcast(
-                this, 0, new Intent(ACTION_USB_PERMISSION), flags
-        );
+        btnConnect.setOnClickListener(v -> connect());
+        btnDisconnect.setOnClickListener(v -> manager.disconnect());
 
-        BroadcastReceiver permissionReceiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context context, Intent intent) {
-                UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
-                if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
-                    log("Разрешение получено");
-                    connect();
-                } else {
-                    log("В доступе отказано");
-                }
-            }
-        };
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(permissionReceiver,
-                    new IntentFilter(ACTION_USB_PERMISSION),
-                    Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            registerReceiver(permissionReceiver, new IntentFilter(ACTION_USB_PERMISSION));
-        }
-
-        // Заполняем список скоростей
+        // Скорости: 115200 по умолчанию
         List<String> bauds = Arrays.asList("9600", "19200", "38400", "57600", "115200");
         ArrayAdapter<String> adapterBaud = new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_dropdown_item, bauds);
         spinnerBaud.setAdapter(adapterBaud);
-        spinnerBaud.setSelection(4); // по умолчанию 115200
+        spinnerBaud.setSelection(4);
 
-        btnConnect.setOnClickListener(v -> connect());
-        btnDisconnect.setOnClickListener(v -> disconnect());
+        // Синхронизируем кнопки с текущим реальным состоянием
+        btnConnect.setEnabled(!manager.isConnected());
+        btnDisconnect.setEnabled(manager.isConnected());
 
         refreshDeviceList();
 
+        // --- дальше без изменений: тариф, вкладки, ключ ---
         spinnerTariff = findViewById(R.id.spinnerTariff);
-
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(
-                this,
-                android.R.layout.simple_spinner_item,
-                tariffNames
-        );
-
-        adapter.setDropDownViewResource(
-                android.R.layout.simple_spinner_dropdown_item
-        );
-
+        ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_item, tariffNames);
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         spinnerTariff.setAdapter(adapter);
-        SharedPreferences prefs = getSharedPreferences(
-                "AppSettings",
-                MODE_PRIVATE
-        );
-        String savedTariff = prefs.getString(
-                "selectedTariff",
-                "SET_BASIC"
-        );
 
+        SharedPreferences prefs = getSharedPreferences("AppSettings", MODE_PRIVATE);
+        String savedTariff = prefs.getString("selectedTariff", "SET_BASIC");
         int savedPosition = 0;
         for (int i = 0; i < tariffCodes.length; i++) {
-            if (tariffCodes[i].equals(savedTariff)) {
-                savedPosition = i;
-                break;
-            }
+            if (tariffCodes[i].equals(savedTariff)) { savedPosition = i; break; }
         }
-
         spinnerTariff.setSelection(savedPosition);
+        spinnerTariff.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                prefs.edit().putString("selectedTariff", tariffCodes[position]).apply();
+            }
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) { }
+        });
 
-        // Сохраняем выбор при каждом изменении
-        spinnerTariff.setOnItemSelectedListener(
-                new AdapterView.OnItemSelectedListener() {
-                    @Override
-                    public void onItemSelected(
-                            AdapterView<?> parent,
-                            View view,
-                            int position,
-                            long id
-                    ) {
-                        prefs.edit()
-                                .putString("selectedTariff", tariffCodes[position])
-                                .apply();
-                    }
-                    @Override
-                    public void onNothingSelected(AdapterView<?> parent) {
-                    }
-                }
-        );
+        tabLayout = findViewById(R.id.tabLayout);
+        tabConnection = findViewById(R.id.tabConnection);
+        tabTariff = findViewById(R.id.tabTariff);
+        tabApiKey = findViewById(R.id.tabApiKey);
+
+        tabLayout.addTab(tabLayout.newTab().setText("Подключение"));
+        tabLayout.addTab(tabLayout.newTab().setText("Товар"));
+        tabLayout.addTab(tabLayout.newTab().setText("Ключ"));
+        tabLayout.addOnTabSelectedListener(new TabLayout.OnTabSelectedListener() {
+            @Override public void onTabSelected(TabLayout.Tab tab) { showTab(tab.getPosition()); }
+            @Override public void onTabUnselected(TabLayout.Tab tab) { }
+            @Override public void onTabReselected(TabLayout.Tab tab) { }
+        });
+
+        apiKeyStorage = new ApiKeyStorage(this);
+        EditText etApiKey = findViewById(R.id.etApiKey);
+        Button btnSaveApiKey = findViewById(R.id.btnSaveApiKey);
+        TextView tvKeyStatus = findViewById(R.id.tvKeyStatus);
+
+        String currentKey = apiKeyStorage.get();
+        tvKeyStatus.setText(currentKey != null
+                ? "Ключ задан: " + maskKey(currentKey)
+                : "Ключ не задан — запросы к серверу будут отклоняться (401)");
+
+        btnSaveApiKey.setOnClickListener(v -> {
+            String key = etApiKey.getText().toString().trim();
+            if (key.isEmpty()) {
+                Toast.makeText(this, "Введите ключ", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            try {
+                apiKeyStorage.save(key);
+                tvKeyStatus.setText("Ключ задан: " + maskKey(key));
+                etApiKey.setText("");
+                Toast.makeText(this, "Ключ сохранён", Toast.LENGTH_SHORT).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "Ошибка сохранения: " + e.getMessage(),
+                        Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        manager.setListener(connectionListener);
+        // на случай, если подключение уже произошло в фоне
+        btnConnect.setEnabled(!manager.isConnected());
+        btnDisconnect.setEnabled(manager.isConnected());
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        manager.setListener(null); // не держим ссылку на умершую активити
+    }
+
+    private void showTab(int position) {
+        tabConnection.setVisibility(position == 0 ? View.VISIBLE : View.GONE);
+        tabTariff.setVisibility(position == 1 ? View.VISIBLE : View.GONE);
+        tabApiKey.setVisibility(position == 2 ? View.VISIBLE : View.GONE);
+    }
+
+    private String maskKey(String key) {
+        if (key.length() <= 8) return "****";
+        return key.substring(0, 4) + "..." + key.substring(key.length() - 4);
     }
 
     private void refreshDeviceList() {
-        UsbSerialProber prober = UsbSerialProber.getDefaultProber();
-        driverList.clear();
-        driverList.addAll(prober.findAllDrivers(usbManager));
-
+        driverList = manager.getDriverList();
         List<String> names = new ArrayList<>();
         for (UsbSerialDriver driver : driverList) {
             UsbDevice dev = driver.getDevice();
-            String name = String.format("VID:%04X PID:%04X (%s)",
-                    dev.getVendorId(), dev.getProductId(), driver.getClass().getSimpleName());
-            names.add(name);
+            names.add(String.format("VID:%04X PID:%04X (%s)",
+                    dev.getVendorId(), dev.getProductId(),
+                    driver.getClass().getSimpleName()));
         }
-
-        ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_dropdown_item, names);
+        ArrayAdapter<String> adapter;
         if (names.isEmpty()) {
             adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item,
                     new String[]{"Устройства не найдены"});
+        } else {
+            adapter = new ArrayAdapter<>(this,
+                    android.R.layout.simple_spinner_dropdown_item, names);
         }
         spinnerDevices.setAdapter(adapter);
     }
 
     private void connect() {
         if (driverList.isEmpty()) {
-            log("Нет доступных USB-Serial устройств");
+            manager.setListener(connectionListener); // чтобы лог увидел
+            tvLog.append("Нет доступных USB-Serial устройств\n");
             return;
         }
-
         int position = spinnerDevices.getSelectedItemPosition();
         if (position < 0 || position >= driverList.size()) return;
 
-        UsbSerialDriver driver = driverList.get(position);
-        UsbDevice device = driver.getDevice();
-
-        if (!usbManager.hasPermission(device)) {
-            usbManager.requestPermission(device, permissionIntent);
-            log("Запрошено разрешение");
-            return;
-        }
-
-        try {
-            var connection = usbManager.openDevice(device);
-            if (connection == null) {
-                log("Не удалось открыть устройство");
-                return;
-            }
-
-            serialPort = driver.getPorts().get(0);
-            serialPort.open(connection);
-
-            int baud = Integer.parseInt(spinnerBaud.getSelectedItem().toString());
-            serialPort.setParameters(baud,
-                    UsbSerialPort.DATABITS_8,
-                    UsbSerialPort.STOPBITS_1,
-                    UsbSerialPort.PARITY_NONE);
-
-            ioManager = new SerialInputOutputManager(serialPort, this);
-            new Thread(ioManager).start();
-
-            btnConnect.setEnabled(false);
-            btnDisconnect.setEnabled(true);
-            log("Подключено (baud: " + baud + ")");
-
-            // Обновляем статус на главном экране
-            MainActivity.isConnected = true;
-        } catch (Exception e) {
-            log("Ошибка подключения: " + e.getMessage());
-            disconnect();
-        }
-    }
-
-    private void disconnect() {
-        try { if (ioManager != null) ioManager.stop(); } catch (Exception ignored) {}
-        ioManager = null;
-        try { if (serialPort != null) serialPort.close(); } catch (Exception ignored) {}
-        serialPort = null;
-
-        btnConnect.setEnabled(true);
-        btnDisconnect.setEnabled(false);
-        log("Отключено");
-
-        MainActivity.isConnected = false;
-    }
-
-    // Метод для внутреннего использования (вызывается из статического sendHexMessage)
-    private void sendMessageInternal(String hexText) {
-        if (serialPort == null) {
-            log("Порт не открыт");
-            return;
-        }
-
-        String clean = hexText.replaceAll("[^0-9A-Fa-f]", "");
-        if (clean.length() % 2 != 0) {
-            log("Некорректный hex (нечётное количество символов)");
-            return;
-        }
-
-        byte[] bytes = new byte[clean.length() / 2];
-        for (int i = 0; i < bytes.length; i++) {
-            int value = Integer.parseInt(clean.substring(i * 2, i * 2 + 2), 16);
-            bytes[i] = (byte) value;
-        }
-
-        try {
-            serialPort.write(bytes, 1000);
-            log("Отправлено: " + bytesToHex(bytes));
-        } catch (Exception e) {
-            log("Ошибка отправки: " + e.getMessage());
-        }
-    }
-
-    private String bytesToHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < bytes.length; i++) {
-            if (i > 0) sb.append(' ');
-            sb.append(String.format("%02X", bytes[i]));
-        }
-        return sb.toString();
-    }
-
-    private void log(String msg) {
-        runOnUiThread(() -> tvLog.append(msg + "\n"));
-    }
-
-    @Override
-    public void onNewData(byte[] data) {
-        log("Получено: " + bytesToHex(data));
-    }
-
-    @Override
-    public void onRunError(Exception e) {
-        log("Ошибка порта: " + e.getMessage());
-        runOnUiThread(this::disconnect);
+        int baud = Integer.parseInt(spinnerBaud.getSelectedItem().toString());
+        manager.connect(driverList.get(position), baud);
     }
 }
